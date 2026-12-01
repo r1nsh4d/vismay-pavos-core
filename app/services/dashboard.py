@@ -33,11 +33,17 @@ async def get_order_dashboard(
     date_to: Optional[date] = None,
     status: Optional[OrderStatus] = None,
     tenant_id: Optional[uuid.UUID] = None,
+    lineage: str = "both",
 ) -> dict:
     """Order counts / value / pieces for a date range, broken down by status and by day.
 
     Date range is inclusive on order `created_at`. A single date (date_from == date_to)
     gives one day; omit both for all-time. `status` narrows every figure to that status.
+
+    `lineage` filters by order hierarchy for the pie chart:
+    - `parent` → only parent / standalone orders (no `parent_order_id`)
+    - `child`  → only child orders (split from a parent)
+    - `both`   → everything (default)
     """
     filters = [Order.is_deleted == False]  # noqa
     if date_from:
@@ -48,6 +54,10 @@ async def get_order_dashboard(
         filters.append(Order.status == status)
     if tenant_id:
         filters.append(Order.tenant_id == tenant_id)
+    if lineage == "parent":
+        filters.append(Order.parent_order_id == None)  # noqa
+    elif lineage == "child":
+        filters.append(Order.parent_order_id != None)  # noqa
 
     total_orders, total_value = (await db.execute(
         select(func.count(Order.id), func.coalesce(func.sum(Order.total_amount), 0)).where(*filters)
@@ -58,12 +68,20 @@ async def get_order_dashboard(
         .select_from(OrderItem).join(Order, OrderItem.order_id == Order.id).where(*filters)
     )).scalar() or 0
 
-    by_status = [
-        {"status": s.value, "count": c, "value": round(float(v), 2)}
+    # Group present statuses, then zero-fill EVERY status so the pie chart always shows
+    # all of them (billed / on_hold included) even when their count is 0 for the range.
+    status_rows = {
+        s.value: (c, round(float(v), 2))
         for s, c, v in (await db.execute(
             select(Order.status, func.count(Order.id), func.coalesce(func.sum(Order.total_amount), 0))
             .where(*filters).group_by(Order.status)
         )).all()
+    }
+    by_status = [
+        {"status": st.value,
+         "count": status_rows.get(st.value, (0, 0.0))[0],
+         "value": status_rows.get(st.value, (0, 0.0))[1]}
+        for st in OrderStatus
     ]
 
     day_col = func.date(Order.created_at)
@@ -79,6 +97,7 @@ async def get_order_dashboard(
         "dateFrom": str(date_from) if date_from else None,
         "dateTo": str(date_to) if date_to else None,
         "status": status.value if status else None,
+        "lineage": lineage,
         "totalOrders": total_orders,
         "totalValue": round(float(total_value), 2),
         "totalPieces": int(total_pieces),

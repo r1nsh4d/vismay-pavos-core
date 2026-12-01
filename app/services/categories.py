@@ -41,6 +41,7 @@ async def create_category(db: AsyncSession, cat_in: CategoryCreate) -> Category:
     cat = Category(**cat_in.model_dump())
     db.add(cat)
     await db.flush()
+    await db.refresh(cat)  # load server-generated timestamps before serialization
     return cat
 
 
@@ -48,6 +49,10 @@ async def update_category(db: AsyncSession, cat: Category, cat_in: CategoryUpdat
     for field, value in cat_in.model_dump(exclude_unset=True).items():
         setattr(cat, field, value)
     await db.flush()
+    # `updated_at` has a server-side onupdate (func.now()); SQLAlchemy expires it after the
+    # UPDATE, so refresh reloads it inside the async context — otherwise serializing the
+    # object triggers a lazy DB read on a sync attribute access → MissingGreenlet (500).
+    await db.refresh(cat)
     return cat
 
 

@@ -807,6 +807,7 @@ async def get_estimate_split_preview(db: AsyncSession, order: Order) -> dict:
     for item in order.items:
         if order.order_type == OrderType.individual:
             available_now = await _get_available_individual(db, item.variant_id)  # pieces
+            set_qty = None  # individual lines have no box size
         else:
             # _get_available_bundle returns whole SETS; item.count is in PIECES, so convert
             # to pieces (sets × set_qty). Bundle availability is therefore always a whole
@@ -828,6 +829,8 @@ async def get_estimate_split_preview(db: AsyncSession, order: Order) -> dict:
             "variantColor": item.variant.color if item.variant else None,
             "setTypeId": str(item.set_type_id) if item.set_type_id else None,
             "setTypeName": item.set_type.name if item.set_type else None,
+            "setQty": set_qty or None,
+            "boxCount": (item.count // set_qty) if set_qty else None,
             "requested": item.count,
             "available": coverable,
             "shortfall": shortfall,
@@ -1466,6 +1469,13 @@ def _ts(val) -> Optional[str]:
 
 def serialize_order_item(item: OrderItem) -> dict:
     total_returned = sum(r.count for r in item.item_returns) if hasattr(item, "item_returns") and item.item_returns else 0
+    # Box size (pieces per set) carried on the line itself, so the app never has to resolve it
+    # from the separate set-types list. This still works when the set type was soft-deleted —
+    # the line's set_type relation loads regardless of is_deleted. None for individual lines.
+    set_qty = (
+        int(item.set_type.total_pieces)
+        if item.set_type and item.set_type.total_pieces else None
+    )
     return {
         "id": str(item.id),
         "productId": str(item.product_id),
@@ -1480,6 +1490,10 @@ def serialize_order_item(item: OrderItem) -> dict:
         "variantThumbnailUrl": item.variant.thumbnail_url if item.variant else None,
         "setTypeId": str(item.set_type_id) if item.set_type_id else None,
         "setTypeName": item.set_type.name if item.set_type else None,
+        # Pieces per box for this line (None for individual lines).
+        "setQty": set_qty,
+        # Whole boxes = count / setQty (None when box size is unknown).
+        "boxCount": (item.count // set_qty) if set_qty else None,
         "count": item.count,
         "returnedCount": total_returned,
         "remainingCount": item.count - total_returned,

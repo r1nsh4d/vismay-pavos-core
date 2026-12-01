@@ -53,15 +53,20 @@ async def order_summary(
     date_to: date | None = None,
     status: OrderStatus | None = None,
     tenant_id: uuid.UUID | None = None,
+    lineage: str = Query("both", pattern="^(parent|child|both)$",
+                         description="Pie-chart hierarchy filter: parent | child | both"),
     db: AsyncSession = Depends(get_db),
 ):
     """Per-day order counts / value / pieces with status + date filters.
 
     Defaults to **today** when no dates are given. Single day: date_from == date_to; any range works.
+    `byStatus` always lists every status (zero-filled), so billed / on_hold are always present.
+    `lineage` filters the pie chart to parent-only, child-only, or both.
     """
     date_from, date_to = _default_range(date_from, date_to)
     data = await dash_svc.get_order_dashboard(
-        db, date_from=date_from, date_to=date_to, status=status, tenant_id=tenant_id
+        db, date_from=date_from, date_to=date_to, status=status,
+        tenant_id=tenant_id, lineage=lineage,
     )
     return ResponseModel(data=data, message="Order dashboard fetched")
 

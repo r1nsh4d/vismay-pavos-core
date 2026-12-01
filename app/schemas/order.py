@@ -192,6 +192,8 @@ class OrderItemResponse(CamelModel):
     variant_thumbnail_url: Optional[str] = None
     set_type_id: Optional[uuid.UUID] = None
     set_type_name: Optional[str] = None
+    set_qty: Optional[int] = None   # pieces per box (bundle lines only)
+    box_count: Optional[int] = None  # whole boxes = count / setQty
     count: int
     returned_count: int = 0
     remaining_count: int = 0

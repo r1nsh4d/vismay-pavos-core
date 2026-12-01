@@ -54,6 +54,7 @@ class ProductVariantUpsert(CamelModel):
 
 class ProductUpdate(CamelModel):
     name: Optional[str] = None
+    category_id: Optional[uuid.UUID] = None   # move a product to a different category (fix mis-categorized products)
     model_id: Optional[uuid.UUID] = None
     description: Optional[str] = None
     dp_price: Optional[float] = None
