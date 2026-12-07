@@ -34,8 +34,19 @@ class Settings(BaseSettings):
     # Travel-allowance daily distance calculation (all tunable via .env)
     TA_GPS_MAX_ACCURACY_M: float = 50.0   # drop pings whose GPS accuracy radius is worse than this
     TA_MIN_SEGMENT_M: float = 30.0        # ignore hops shorter than this (GPS drift while stationary)
-    TA_ROAD_FACTOR: float = 1.3           # scale crow-flies distance to approximate real road distance
+    TA_ROAD_FACTOR: float = 1.3           # road-estimate factor, applied ONLY to under-sampled hops
     TA_EXCLUDE_IN_SHOP: bool = True       # don't count drift accumulated while parked inside a shop
+    TA_MAX_SPEED_KMPH: float = 100.0      # drop hops implying a faster speed (GPS spikes / teleports)
+    TA_DENSE_GAP_S: float = 60.0          # hops sampled within this gap already trace the road (factor 1.0)
+
+    # OSRM road-snapping (map matching) — authoritative, road-snapped TA/DA distance.
+    # OFF until the OSRM service + Kerala map data are set up (see scripts/osrm_setup.sh),
+    # then set OSRM_ENABLED=true in .env. When off/unreachable the formula above is used.
+    OSRM_ENABLED: bool = False
+    OSRM_URL: str = "http://osrm:5000"    # internal compose address of the osrm service
+    OSRM_PROFILE: str = "driving"         # path segment in the OSRM match API
+    OSRM_TIMEOUT_S: float = 15.0          # per-request timeout; on timeout we fall back to the formula
+    OSRM_CHUNK_SIZE: int = 90             # max coordinates per match request (OSRM caps this)
 
     # Shop-entry geofence
     SHOP_ENTRY_GEOFENCE: bool = True         # validate the executive is near the shop on entry

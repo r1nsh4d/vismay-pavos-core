@@ -127,24 +127,96 @@ async def _calculate_total_distance(db: AsyncSession, work_log_id: uuid.UUID) ->
     # distance is derived from (== summing the map polyline).
     raw_m = sum(_seg_m(kept[i - 1], kept[i]) for i in range(1, len(kept)))
 
-    # Noise-cleaned total: drop sub-threshold jitter and drift while parked inside a shop.
+    max_speed = settings.TA_MAX_SPEED_KMPH
+    dense_gap = settings.TA_DENSE_GAP_S
+    road_factor = settings.TA_ROAD_FACTOR
+
+    # Noise-cleaned total. For each hop between two consecutive fixes we:
+    #   - drop sub-threshold jitter (GPS drift while standing still),
+    #   - drop zero/negative-time hops (duplicate or out-of-order timestamps — e.g. a
+    #     shop_entry/exit logged in the same second as a ping, which otherwise "bounces"
+    #     between the shop's coordinates and the drifting position),
+    #   - drop impossible speeds (GPS spikes / teleports),
+    #   - drop drift accumulated while parked inside a single shop visit,
+    # and then stretch ONLY under-sampled hops to road distance. Densely-sampled hops
+    # (small time gap) already trace the road, so multiplying them by a road factor
+    # over-counts — which is why a flat global factor made well-tracked days read ~30%
+    # high while sparsely-tracked days read about right.
     cleaned_m = 0.0
     for i in range(1, len(kept)):
         a, b = kept[i - 1], kept[i]
         seg_m = _seg_m(a, b)
         if seg_m < settings.TA_MIN_SEGMENT_M:
             continue  # jitter / standing still
+        gap_s = 0.0
+        if a.recorded_at and b.recorded_at:
+            gap_s = (_aware(b.recorded_at) - _aware(a.recorded_at)).total_seconds()
+        if gap_s <= 0:
+            continue  # duplicate / out-of-order timestamp → not a real hop
+        if (seg_m / gap_s) * 3.6 > max_speed:
+            continue  # impossible speed → GPS spike / teleport
         sa = _shop_of(a.recorded_at)
         if sa is not None and sa == _shop_of(b.recorded_at):
             continue  # both points inside the SAME shop visit → parked drift, not travel
-        cleaned_m += seg_m
+        # Dense sampling already follows the road; only estimate the road over big gaps.
+        factor = 1.0 if gap_s <= dense_gap else road_factor
+        cleaned_m += seg_m * factor
 
     # Safety net: the noise filters must never wipe out a day that actually moved.
     # If cleaning zeroed a day that has real point-to-point distance, keep the raw total.
     total_m = cleaned_m if cleaned_m > 0 else raw_m
 
-    total_km = (total_m / 1000.0) * settings.TA_ROAD_FACTOR
+    total_km = total_m / 1000.0   # road factor is now applied per-hop above, not globally
     return round(total_km, 2)
+
+
+async def _osrm_distance_km(db: AsyncSession, work_log_id: uuid.UUID) -> float | None:
+    """Road-snapped distance via OSRM map matching, or None if OSRM is off/unreachable
+    or can't match the track. Builds the same cleaned track as the formula (accuracy
+    filter, drop in-shop drift, collapse stationary clusters) so OSRM only sees real
+    travel points. Called once per day at checkout — never per ping."""
+    if not settings.OSRM_ENABLED:
+        return None
+
+    events = (await db.execute(
+        select(LocationEvent)
+        .where(LocationEvent.work_log_id == work_log_id)
+        .order_by(LocationEvent.recorded_at.asc())
+    )).scalars().all()
+    if len(events) < 2:
+        return None
+
+    intervals = []
+    if settings.TA_EXCLUDE_IN_SHOP:
+        visits = (await db.execute(
+            select(ShopVisit).where(ShopVisit.work_log_id == work_log_id)
+        )).scalars().all()
+        intervals = [(_aware(v.entry_at), _aware(v.exit_at)) for v in visits if v.entry_at]
+
+    def _in_shop(ts) -> bool:
+        ts = _aware(ts)
+        for start, end in intervals:
+            if start and ts >= start and (end is None or ts <= end):
+                return True
+        return False
+
+    max_acc = settings.TA_GPS_MAX_ACCURACY_M
+    min_seg = settings.TA_MIN_SEGMENT_M
+    points: list[tuple[float, float, float | None]] = []
+    last = None
+    for e in events:
+        if e.accuracy is not None and float(e.accuracy) > max_acc:
+            continue  # low-quality fix
+        if _in_shop(e.recorded_at):
+            continue  # parked inside a shop
+        lat, lng = float(e.latitude), float(e.longitude)
+        if last is not None and _haversine_km(last[0], last[1], lat, lng) * 1000.0 < min_seg:
+            continue  # collapse a stationary cluster to one point
+        points.append((lat, lng, float(e.accuracy) if e.accuracy is not None else None))
+        last = (lat, lng)
+
+    from app.services import osrm  # lazy import; osrm is optional
+    return await osrm.matched_distance_km(points)
 
 
 # ── Check In ───────────────────────────────────────────────────────────────────
@@ -293,7 +365,14 @@ async def check_out(
     await db.flush()
 
     total_distance = await _calculate_total_distance(db, work_log.id)
-    work_log.total_distance_km = total_distance
+    # Prefer the road-snapped OSRM distance for the final, authoritative figure; if OSRM is
+    # off, unreachable, or can't match, keep the formula estimate. Any OSRM error must never
+    # break checkout.
+    try:
+        matched = await _osrm_distance_km(db, work_log.id)
+    except Exception:
+        matched = None
+    work_log.total_distance_km = matched if matched is not None else total_distance
 
     # Count total shops
     shop_count = (await db.execute(

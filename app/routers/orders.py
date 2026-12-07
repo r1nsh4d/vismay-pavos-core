@@ -15,6 +15,7 @@ from app.schemas.order import (
     SplitOrderInput, CreateOrderReturnInput,
     UpdateDeliveredAtInput, UpdateOrderItemInput, OrderBillUpdate,
     BulkOrderItemChange, OrderPriceTypeUpdate, OrderFullEdit,
+    OrderQuoteRequest, OrderQuoteResponse,
 )
 from app.services import orders as order_svc
 from app.models.order import OrderStatus, OrderType, CANCELLABLE_STATUSES
@@ -140,6 +141,19 @@ async def get_order(
 
 
 # ── Create ─────────────────────────────────────────────────────────────────────
+
+@router.post("/quote", response_model=CommonResponse)
+async def quote_order(
+    data: OrderQuoteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Authoritative cart total — runs the same pricing as order creation but creates
+    nothing and touches no stock. The app should display this instead of computing its
+    own total, so the cart can never disagree with the placed order."""
+    quote = await order_svc.quote_order(db, data)
+    return ResponseModel(data=OrderQuoteResponse.model_validate(quote), message="Quote calculated")
+
 
 @router.post("/bundle", response_model=CommonResponse)
 async def create_bundle_order(

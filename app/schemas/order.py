@@ -50,6 +50,54 @@ class IndividualOrderCreate(CamelModel):
     items: List[IndividualOrderItemCreate]
 
 
+# ── Quote (cart total preview; creates nothing, touches no stock) ────────────────
+
+class QuoteItemInput(CamelModel):
+    """One cart line.
+
+    - Bundle line: send `setTypeId`; `count` is the number of BOXES (sets).
+    - Individual line: send `variantId` (optional); `count` is the number of PIECES.
+    """
+    product_id: uuid.UUID
+    set_type_id: Optional[uuid.UUID] = None
+    variant_id: Optional[uuid.UUID] = None
+    count: int
+
+
+class OrderQuoteRequest(CamelModel):
+    """Ask the backend for the authoritative total of a cart. Same math as order
+    creation, so what the app shows always matches what the order will actually cost."""
+    price_type: PriceType = PriceType.mrp
+    discount_percent: float = 0
+    discount_flat: float = 0
+    items: List[QuoteItemInput]
+
+
+class QuoteLineResponse(CamelModel):
+    product_id: uuid.UUID
+    product_name: Optional[str] = None
+    set_type_id: Optional[uuid.UUID] = None
+    set_type_name: Optional[str] = None
+    set_qty: Optional[int] = None     # pieces per box (bundle lines only)
+    box_count: Optional[int] = None   # number of boxes (bundle lines only)
+    variant_id: Optional[uuid.UUID] = None
+    count: int                        # exactly what the app sent (boxes or pieces)
+    pieces: int                       # total pieces this line represents
+    unit_price: float                 # PER PIECE
+    line_total: float
+
+
+class OrderQuoteResponse(CamelModel):
+    price_type: PriceType
+    item_count: int
+    subtotal: float
+    discount_percent: float
+    discount_flat: float
+    discount_amount: float
+    total_amount: float
+    lines: List[QuoteLineResponse]
+
+
 # ── Updates ────────────────────────────────────────────────────────────────────
 
 class OrderNoteUpdate(CamelModel):

@@ -16,6 +16,7 @@ from app.models.shop import Shop
 from app.schemas.order import (
     BundleOrderCreate, IndividualOrderCreate,
     SplitOrderInput, CreateOrderReturnInput,
+    OrderQuoteRequest,
 )
 from app.core.exceptions import AppException
 from app.config import settings
@@ -114,6 +115,81 @@ def _recalculate_totals(order: Order, items=None) -> None:
     order.subtotal = subtotal
     order.discount_amount = discount_amount
     order.total_amount = round(subtotal - discount_amount, 2)
+
+
+async def quote_order(db: AsyncSession, data: OrderQuoteRequest) -> dict:
+    """Authoritative cart total — the SAME math as order creation, but creates nothing
+    and touches no stock.
+
+    The app should display these numbers instead of computing its own, so the cart total
+    can never drift from what the order will actually cost. Mirrors the per-line pricing in
+    `create_bundle_order` / `create_individual_order` and the rounding in `_recalculate_totals`.
+    """
+    lines: list[dict] = []
+    subtotal = 0.0
+
+    for item in data.items:
+        product = await db.scalar(select(Product).where(Product.id == item.product_id))
+        if not product:
+            raise AppException(status_code=404, detail=f"Product {item.product_id} not found")
+        unit_price = _get_unit_price(product, data.price_type)  # PER PIECE
+
+        if item.set_type_id is not None:
+            # Bundle line: `count` is a number of BOXES; a box holds `set_qty` pieces.
+            set_type = await db.scalar(select(SetType).where(SetType.id == item.set_type_id))
+            if not set_type:
+                raise AppException(status_code=404, detail=f"SetType {item.set_type_id} not found")
+            set_qty = int(set_type.total_pieces or 0)
+            pieces = item.count * set_qty
+            line_total = round(unit_price * set_qty * item.count, 2)  # perPiece × piecesPerSet × boxes
+            lines.append({
+                "product_id": product.id,
+                "product_name": product.name,
+                "set_type_id": set_type.id,
+                "set_type_name": set_type.name,
+                "set_qty": set_qty,
+                "box_count": item.count,
+                "variant_id": None,
+                "count": item.count,
+                "pieces": pieces,
+                "unit_price": unit_price,
+                "line_total": line_total,
+            })
+        else:
+            # Individual line: `count` is a number of PIECES.
+            pieces = item.count
+            line_total = round(unit_price * item.count, 2)
+            lines.append({
+                "product_id": product.id,
+                "product_name": product.name,
+                "set_type_id": None,
+                "set_type_name": None,
+                "set_qty": None,
+                "box_count": None,
+                "variant_id": item.variant_id,
+                "count": item.count,
+                "pieces": pieces,
+                "unit_price": unit_price,
+                "line_total": line_total,
+            })
+        subtotal += line_total
+
+    subtotal = round(subtotal, 2)
+    percent_discount = round(subtotal * float(data.discount_percent) / 100, 2)
+    flat_discount = float(data.discount_flat)
+    discount_amount = round(min(percent_discount + flat_discount, subtotal), 2)
+    total_amount = round(subtotal - discount_amount, 2)
+
+    return {
+        "price_type": data.price_type,
+        "item_count": len(lines),
+        "subtotal": subtotal,
+        "discount_percent": float(data.discount_percent),
+        "discount_flat": flat_discount,
+        "discount_amount": discount_amount,
+        "total_amount": total_amount,
+        "lines": lines,
+    }
 
 
 # ── Queries ────────────────────────────────────────────────────────────────────

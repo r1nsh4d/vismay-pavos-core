@@ -36,6 +36,20 @@ services:
       - .:/app
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
+  # Road-snapping / map-matching engine for TA/DA distance. Internal only (no published
+  # port) — the app reaches it at http://osrm:5000 on vismay_net.
+  # IMPORTANT: run scripts/osrm_setup.sh ONCE before starting this (it needs the Kerala
+  # map data in ./osrm-data); otherwise the container will restart-loop on missing data.
+  osrm:
+    image: ghcr.io/project-osrm/osrm-backend:v5.27.1
+    container_name: vismay_osrm
+    command: ["osrm-routed", "--algorithm", "mld", "--max-matching-size", "2000", "/data/southern-zone-latest.osrm"]
+    volumes:
+      - ./osrm-data:/data
+    networks:
+      - vismay_net
+    restart: unless-stopped
+
   pgadmin:
     image: dpage/pgadmin4:latest
     container_name: vismay_pgadmin
