@@ -29,6 +29,31 @@ def _default_range(date_from: date | None, date_to: date | None) -> tuple[date, 
     return (date_from or today, date_to or today)
 
 
+def _executive_excel_rows(rows: list[dict]) -> list[dict]:
+    """Flatten executive KPI/performance rows for Excel — one row per executive, with a
+    COUNT (#) and VALUE (₹) column for every order status, plus targets and attendance."""
+    flat = []
+    for r in rows:
+        d = {
+            "Executive": r["name"], "Phone": r["phone"], "Districts": r["districts"],
+            "Orders": r["orders"], "Order Value": r["orderValue"], "Pieces": r["pieces"],
+            "Delivery Rate %": r["deliveryRate"],
+            "Count Target": r["orderCountTarget"], "Count Achv %": r["countAchievement"],
+            "Value Target": r["orderValueTarget"], "Value Achv %": r["valueAchievement"],
+            "Pieces Target": r["orderPiecesTarget"], "Pieces Achv %": r["piecesAchievement"],
+            "Days Worked": r["daysWorked"], "Distance (km)": r["distanceKm"],
+            "Work Hours": r["workHours"], "Shops Visited": r["shopsVisited"],
+        }
+        # One pair of columns per status: "<Status> #" (count) and "<Status> ₹" (value).
+        for stt in OrderStatus:
+            s = r["byStatus"][stt.value]
+            label = stt.value.replace("_", " ").title()
+            d[f"{label} #"] = s["count"]
+            d[f"{label} ₹"] = s["value"]
+        flat.append(d)
+    return flat
+
+
 @me_router.get("/earnings", response_model=CommonResponse)
 async def my_earnings(
     date_from: date | None = None,
@@ -135,6 +160,21 @@ async def executive_performance(
     date_from, date_to = _default_range(date_from, date_to)
     data = await dash_svc.get_executive_performance(db, date_from, date_to, tenant_id)
     return ResponseModel(data=data, message="Executive performance fetched")
+
+
+@router.get("/executive-performance/excel")
+async def executive_performance_excel(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    tenant_id: uuid.UUID | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """Executive performance table as Excel — every executive, every value."""
+    date_from, date_to = _default_range(date_from, date_to)
+    rows = await dash_svc.get_executive_performance(db, date_from, date_to, tenant_id)
+    flat = _executive_excel_rows(rows)
+    return excel_response(generate_excel(flat, "Executive Performance"),
+                          f"executive_performance_{_now_str()}")
 
 
 @router.get("/breakdown", response_model=CommonResponse)
@@ -282,16 +322,7 @@ async def kpi_executives_excel(
     """Executive KPI table as Excel (per-category detail is omitted from the flat sheet)."""
     date_from, date_to = _default_range(date_from, date_to)
     rows = await dash_svc.get_executive_kpis(db, date_from, date_to, tenant_id)
-    flat = [{
-        "Executive": r["name"], "Phone": r["phone"], "Districts": r["districts"],
-        "Orders": r["orders"], "Order Value": r["orderValue"], "Pieces": r["pieces"],
-        "Delivered": r["delivered"], "Delivery Rate %": r["deliveryRate"],
-        "Count Target": r["orderCountTarget"], "Count Achv %": r["countAchievement"],
-        "Value Target": r["orderValueTarget"], "Value Achv %": r["valueAchievement"],
-        "Pieces Target": r["orderPiecesTarget"], "Pieces Achv %": r["piecesAchievement"],
-        "Days Worked": r["daysWorked"], "Distance (km)": r["distanceKm"],
-        "Work Hours": r["workHours"], "Shops Visited": r["shopsVisited"],
-    } for r in rows]
+    flat = _executive_excel_rows(rows)
     return excel_response(generate_excel(flat, "Executive KPIs"), f"executive_kpis_{_now_str()}")
 
 

@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     OSRM_PROFILE: str = "driving"         # path segment in the OSRM match API
     OSRM_TIMEOUT_S: float = 15.0          # per-request timeout; on timeout we fall back to the formula
     OSRM_CHUNK_SIZE: int = 90             # max coordinates per match request (OSRM caps this)
+    OSRM_GAP_SPLIT_S: float = 240.0       # split the track into continuous sub-tracks at gaps
+                                          # longer than this; each sub-track is map-matched and
+                                          # the gaps are bridged with a straight-line estimate so
+                                          # a tracking dropout no longer wipes out the distance.
+    OSRM_MIN_FRACTION: float = 0.5        # at checkout, only trust the OSRM distance if it is at
+                                          # least this fraction of the formula estimate; otherwise
+                                          # OSRM likely dropped a stretch → fall back to the formula.
 
     # Shop-entry geofence
     SHOP_ENTRY_GEOFENCE: bool = True         # validate the executive is near the shop on entry

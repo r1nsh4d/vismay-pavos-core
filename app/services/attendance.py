@@ -212,11 +212,26 @@ async def _osrm_distance_km(db: AsyncSession, work_log_id: uuid.UUID) -> float |
         lat, lng = float(e.latitude), float(e.longitude)
         if last is not None and _haversine_km(last[0], last[1], lat, lng) * 1000.0 < min_seg:
             continue  # collapse a stationary cluster to one point
-        points.append((lat, lng, float(e.accuracy) if e.accuracy is not None else None))
+        ts = _aware(e.recorded_at).timestamp() if e.recorded_at else None
+        points.append((lat, lng, float(e.accuracy) if e.accuracy is not None else None, ts))
         last = (lat, lng)
 
     from app.services import osrm  # lazy import; osrm is optional
     return await osrm.matched_distance_km(points)
+
+
+async def _final_distance_km(db: AsyncSession, work_log_id: uuid.UUID) -> float:
+    """Authoritative daily distance. Prefer the road-snapped OSRM figure, but only trust it
+    when it isn't implausibly below the formula estimate (a sign OSRM dropped a poorly-sampled
+    stretch); otherwise fall back to the cleaned formula. Any OSRM error falls back too."""
+    formula = await _calculate_total_distance(db, work_log_id)
+    try:
+        matched = await _osrm_distance_km(db, work_log_id)
+    except Exception:
+        matched = None
+    if matched is not None and matched >= settings.OSRM_MIN_FRACTION * formula:
+        return matched
+    return formula
 
 
 # ── Check In ───────────────────────────────────────────────────────────────────
@@ -364,15 +379,9 @@ async def check_out(
 
     await db.flush()
 
-    total_distance = await _calculate_total_distance(db, work_log.id)
-    # Prefer the road-snapped OSRM distance for the final, authoritative figure; if OSRM is
-    # off, unreachable, or can't match, keep the formula estimate. Any OSRM error must never
-    # break checkout.
-    try:
-        matched = await _osrm_distance_km(db, work_log.id)
-    except Exception:
-        matched = None
-    work_log.total_distance_km = matched if matched is not None else total_distance
+    # Authoritative distance: road-snapped OSRM when available and plausible, else the formula.
+    # Guarded + gap-aware inside _final_distance_km; any OSRM error never breaks checkout.
+    work_log.total_distance_km = await _final_distance_km(db, work_log.id)
 
     # Count total shops
     shop_count = (await db.execute(

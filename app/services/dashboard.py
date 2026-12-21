@@ -323,51 +323,24 @@ async def get_top_products(
 async def get_executive_performance(
     db: AsyncSession, date_from, date_to, tenant_id=None,
 ) -> list[dict]:
-    """Per-executive orders / value / delivered / pieces over a date range (parent orders only)."""
-    filters = [
-        Order.is_deleted == False,          # noqa
-        Order.assigned_executive.isnot(None),
-        Order.parent_order_id == None,       # noqa
-        *_created_between(date_from, date_to),
-    ]
-    if tenant_id:
-        filters.append(Order.tenant_id == tenant_id)
+    """Per-executive performance over a date range — EVERY active executive, every metric.
 
-    order_rows = (await db.execute(
-        select(
-            Order.assigned_executive,
-            func.count(Order.id),
-            func.coalesce(func.sum(Order.total_amount), 0),
-            func.coalesce(func.sum(case((Order.status == OrderStatus.delivered, 1), else_=0)), 0),
-        ).where(*filters).group_by(Order.assigned_executive)
-    )).all()
+    Backed by the same authoritative figures as the KPI tab (`get_executive_kpis`), so the
+    two screens never disagree. Includes executives with no orders in the range (zero-filled),
+    all order metrics (orders / value / pieces / delivered + achievements vs target) and the
+    attendance metrics (days worked, distance, work hours, shops visited).
 
-    piece_rows = (await db.execute(
-        select(Order.assigned_executive, func.coalesce(func.sum(OrderItem.count), 0))
-        .select_from(OrderItem).join(Order, OrderItem.order_id == Order.id)
-        .where(*filters).group_by(Order.assigned_executive)
-    )).all()
-    pieces_by = {eid: int(p) for eid, p in piece_rows}
-
-    exec_ids = [eid for eid, *_ in order_rows]
-    names = {}
-    if exec_ids:
-        users = (await db.execute(select(User).where(User.id.in_(exec_ids)))).scalars().all()
-        names = {u.id: f"{u.first_name} {u.last_name or ''}".strip() for u in users}
-
-    result = [
-        {
-            "userId": str(eid),
-            "name": names.get(eid, ""),
-            "totalOrders": int(cnt),
-            "totalValue": round(float(val), 2),
-            "deliveredOrders": int(delivered),
-            "totalPieces": pieces_by.get(eid, 0),
-        }
-        for eid, cnt, val, delivered in order_rows
-    ]
-    result.sort(key=lambda r: r["totalValue"], reverse=True)
-    return result
+    The original short field names (`totalOrders`, `totalValue`, `deliveredOrders`,
+    `totalPieces`) are kept as aliases so existing frontend bindings keep working; the richer
+    KPI field names (`orders`, `orderValue`, `pieces`, `delivered`, …) are present too.
+    """
+    rows = await get_executive_kpis(db, date_from, date_to, tenant_id)
+    for r in rows:
+        r["totalOrders"] = r["orders"]
+        r["totalValue"] = r["orderValue"]
+        r["deliveredOrders"] = r["delivered"]
+        r["totalPieces"] = r["pieces"]
+    return rows
 
 
 async def get_breakdown(
@@ -465,6 +438,12 @@ async def get_period_comparison(
 
 async def _scalar(db, q) -> int:
     return (await db.execute(q)).scalar() or 0
+
+
+def _status_camel(status_value: str) -> str:
+    """order status enum value → camelCase field name, e.g. on_hold → onHold."""
+    head, *rest = status_value.split("_")
+    return head + "".join(p.title() for p in rest)
 
 
 def _months_in_range(date_from: date, date_to: date) -> list[tuple[int, int]]:
@@ -594,6 +573,19 @@ async def get_executive_kpis(db: AsyncSession, date_from, date_to, tenant_id=Non
     )).all()
     pieces_by = {r[0]: int(r[1]) for r in piece_rows}
 
+    # Per-executive order COUNT and VALUE broken down by status, so the table can show a
+    # count and a ₹ value for any status (delivered / billed / on_hold / …) instead of a blank.
+    status_rows = (await db.execute(
+        select(
+            Order.assigned_executive, Order.status,
+            func.count(Order.id), func.coalesce(func.sum(Order.total_amount), 0),
+        ).where(*ofilters).group_by(Order.assigned_executive, Order.status)
+    )).all()
+    status_by: dict = {}
+    for eid, stt, cnt, val in status_rows:
+        key = stt.value if hasattr(stt, "value") else str(stt)
+        status_by.setdefault(eid, {})[key] = (int(cnt), round(float(val), 2))
+
     afilters = [WorkLog.is_deleted == False, WorkLog.user_id.in_(ids), WorkLog.checkin_at.isnot(None)]  # noqa
     if date_from:
         afilters.append(WorkLog.work_date >= date_from)
@@ -690,7 +682,17 @@ async def get_executive_kpis(db: AsyncSession, date_from, date_to, tenant_id=Non
         count_target = tmap.get(TargetType.order_count, 0)
         value_target = tmap.get(TargetType.order_value, 0)
         pieces_target = tmap.get(TargetType.order_pieces, 0)
-        result.append({
+        # Every status zero-filled with its count and ₹ value, so a column for any status
+        # always has a number. These reconcile: Σ count == orders, Σ value == orderValue.
+        scounts = status_by.get(e.id, {})
+        by_status = {
+            st.value: {
+                "count": scounts.get(st.value, (0, 0.0))[0],
+                "value": scounts.get(st.value, (0, 0.0))[1],
+            }
+            for st in OrderStatus
+        }
+        row = {
             "userId": str(e.id),
             "name": f"{e.first_name} {e.last_name or ''}".strip(),
             "phone": e.phone,
@@ -710,8 +712,16 @@ async def get_executive_kpis(db: AsyncSession, date_from, date_to, tenant_id=Non
             "distanceKm": round(dist, 2),
             "workHours": round(minutes / 60, 2),
             "shopsVisited": shops,
+            "byStatus": by_status,
             "byCategory": _exec_categories(e.id),
-        })
+        }
+        # Flat camelCase per status for easy column binding: `billed` (count) + `billedValue`
+        # (₹), `onHold` + `onHoldValue`, etc. (count fields don't overwrite `delivered`).
+        for stv, d in by_status.items():
+            cam = _status_camel(stv)
+            row.setdefault(cam, d["count"])
+            row.setdefault(cam + "Value", d["value"])
+        result.append(row)
     result.sort(key=lambda r: r["orderValue"], reverse=True)
     return result
 
